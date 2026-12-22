@@ -3,10 +3,10 @@ const mongoose = require("mongoose");
 const cors = require("cors");
 
 const app = express();
-const PORT = 5000;
+const PORT = process.env.PORT || 5000;
 
 // Configuration
-const MONGO_URI = "mongodb://127.0.0.1:27017/WomenResourceDB";
+const MONGO_URI = process.env.MONGO_URI || "mongodb://127.0.0.1:27017/WomenResourceDB";
 
 const ADMIN_USERNAME = "admin";
 const ADMIN_EMAIL = "admin@gmail.com";
@@ -15,6 +15,14 @@ const ADMIN_PASSWORD = "Admin@123";
 // Middleware
 app.use(express.json());
 app.use(cors());
+
+// Handle malformed JSON request bodies
+app.use((err, req, res, next) => {
+    if (err instanceof SyntaxError && err.status === 400 && "body" in err) {
+        return res.status(400).json({ message: "Invalid JSON request body" });
+    }
+    return next(err);
+});
 
 // Resource Schema
 const resourceSchema = new mongoose.Schema({
@@ -132,6 +140,30 @@ function isValidWebsite(url) {
     }
 }
 
+function isValidObjectId(id) {
+    return mongoose.Types.ObjectId.isValid(id);
+}
+
+function handleServerError(res, error, fallbackMessage) {
+    console.error(fallbackMessage, error);
+
+    if (error.name === "CastError") {
+        return res.status(400).json({ message: "Invalid resource ID" });
+    }
+
+    if (error.name === "ValidationError") {
+        return res.status(400).json({
+            message: "Invalid resource data",
+            error: error.message
+        });
+    }
+
+    return res.status(500).json({
+        message: fallbackMessage,
+        error: error.message
+    });
+}
+
 // Home API
 app.get("/", (req, res) => {
     res.send("Women Support and Awareness Portal API is running!");
@@ -140,9 +172,15 @@ app.get("/", (req, res) => {
 // Admin Login
 app.post("/admin/login", async (req, res) => {
     try {
-        const { username, password } = req.body;
+        const { username, password } = req.body || {};
 
-        const admin = await Admin.findOne({ username });
+        if (!username || !password) {
+            return res.status(400).json({
+                message: "Username and password are required"
+            });
+        }
+
+        const admin = await Admin.findOne({ username: String(username).trim() });
 
         if (!admin || admin.password !== password) {
             return res.status(401).json({
@@ -156,10 +194,7 @@ app.post("/admin/login", async (req, res) => {
         });
 
     } catch (error) {
-        res.status(500).json({
-            message: "Login failed",
-            error: error.message
-        });
+        return handleServerError(res, error, "Login failed");
     }
 });
 
@@ -180,17 +215,20 @@ app.get("/resources", async (req, res) => {
         res.status(200).json(resources);
 
     } catch (error) {
-        res.status(500).json({
-            message: "Unable to fetch resources",
-            error: error.message
-        });
+        return handleServerError(res, error, "Unable to fetch resources");
     }
 });
 
 // Get Resource by ID
 app.get("/resources/:id", async (req, res) => {
     try {
-        const resource = await Resource.findById(req.params.id);
+        const { id } = req.params;
+
+        if (!isValidObjectId(id)) {
+            return res.status(400).json({ message: "Invalid resource ID" });
+        }
+
+        const resource = await Resource.findById(id);
 
         if (!resource) {
             return res.status(404).json({
@@ -201,32 +239,44 @@ app.get("/resources/:id", async (req, res) => {
         res.status(200).json(resource);
 
     } catch (error) {
-        res.status(400).json({
-            message: "Invalid resource ID"
-        });
+        return handleServerError(res, error, "Unable to fetch resource");
     }
 });
 
 // Get Resources by Category
 app.get("/resources/category/:category", async (req, res) => {
     try {
-        const resources = await Resource.find({
-            category: req.params.category
-        });
+        const category = decodeURIComponent(req.params.category || "").trim();
+        const allowedCategories = [
+            "Women's Rights",
+            "Government Schemes",
+            "Helplines",
+            "Support Organizations"
+        ];
+
+        if (!allowedCategories.includes(category)) {
+            return res.status(400).json({ message: "Invalid category" });
+        }
+
+        const resources = await Resource.find({ category }).sort({ dateAdded: -1 });
 
         res.status(200).json(resources);
 
     } catch (error) {
-        res.status(500).json({
-            message: "Unable to fetch category resources"
-        });
+        return handleServerError(res, error, "Unable to fetch category resources");
     }
 });
 
 // Search Resources by Title
 app.get("/resources/search/:title", async (req, res) => {
     try {
-        const title = req.params.title.replace(
+        const rawTitle = decodeURIComponent(req.params.title || "").trim();
+
+        if (!rawTitle) {
+            return res.status(400).json({ message: "Search title is required" });
+        }
+
+        const title = rawTitle.replace(
             /[.*+?^${}()|[\]\\]/g,
             "\\$&"
         );
@@ -236,15 +286,12 @@ app.get("/resources/search/:title", async (req, res) => {
                 $regex: title,
                 $options: "i"
             }
-        });
+        }).sort({ dateAdded: -1 });
 
         res.status(200).json(resources);
 
     } catch (error) {
-        res.status(500).json({
-            message: "Search failed",
-            error: error.message
-        });
+        return handleServerError(res, error, "Search failed");
     }
 });
 
@@ -257,12 +304,12 @@ app.post("/resources", async (req, res) => {
             description,
             contactNumber,
             websiteLink
-        } = req.body;
+        } = req.body || {};
 
         if (
-            !title ||
-            !category ||
-            !description ||
+            !title?.trim() ||
+            !category?.trim() ||
+            !description?.trim() ||
             description.trim().length < 20
         ) {
             return res.status(400).json({
@@ -286,11 +333,11 @@ app.post("/resources", async (req, res) => {
         }
 
         const newResource = new Resource({
-            title,
-            category,
-            description,
-            contactNumber,
-            websiteLink
+            title: title.trim(),
+            category: category.trim(),
+            description: description.trim(),
+            contactNumber: contactNumber?.trim() || "",
+            websiteLink: websiteLink?.trim() || ""
         });
 
         await newResource.save();
@@ -301,28 +348,31 @@ app.post("/resources", async (req, res) => {
         });
 
     } catch (error) {
-        res.status(500).json({
-            message: "Unable to add resource",
-            error: error.message
-        });
+        return handleServerError(res, error, "Unable to add resource");
     }
 });
 
 // Update Resource
 app.put("/resources/:id", async (req, res) => {
     try {
+        const { id } = req.params;
+
+        if (!isValidObjectId(id)) {
+            return res.status(400).json({ message: "Invalid resource ID" });
+        }
+
         const {
             title,
             category,
             description,
             contactNumber,
             websiteLink
-        } = req.body;
+        } = req.body || {};
 
         if (
-            !title ||
-            !category ||
-            !description ||
+            !title?.trim() ||
+            !category?.trim() ||
+            !description?.trim() ||
             description.trim().length < 20
         ) {
             return res.status(400).json({
@@ -346,13 +396,13 @@ app.put("/resources/:id", async (req, res) => {
         }
 
         const updatedResource = await Resource.findByIdAndUpdate(
-            req.params.id,
+            id,
             {
-                title,
-                category,
-                description,
-                contactNumber,
-                websiteLink
+                title: title.trim(),
+                category: category.trim(),
+                description: description.trim(),
+                contactNumber: contactNumber?.trim() || "",
+                websiteLink: websiteLink?.trim() || ""
             },
             {
                 new: true,
@@ -372,19 +422,20 @@ app.put("/resources/:id", async (req, res) => {
         });
 
     } catch (error) {
-        res.status(400).json({
-            message: "Unable to update resource",
-            error: error.message
-        });
+        return handleServerError(res, error, "Unable to update resource");
     }
 });
 
 // Delete Resource
 app.delete("/resources/:id", async (req, res) => {
     try {
-        const deletedResource = await Resource.findByIdAndDelete(
-            req.params.id
-        );
+        const { id } = req.params;
+
+        if (!isValidObjectId(id)) {
+            return res.status(400).json({ message: "Invalid resource ID" });
+        }
+
+        const deletedResource = await Resource.findByIdAndDelete(id);
 
         if (!deletedResource) {
             return res.status(404).json({
@@ -397,11 +448,22 @@ app.delete("/resources/:id", async (req, res) => {
         });
 
     } catch (error) {
-        res.status(400).json({
-            message: "Unable to delete resource",
-            error: error.message
-        });
+        return handleServerError(res, error, "Unable to delete resource");
     }
+});
+
+// Catch-all for unknown routes
+app.use((req, res) => {
+    res.status(404).json({ message: "Route not found" });
+});
+
+// Global error handler (fallback)
+app.use((err, req, res, next) => {
+    console.error("Unhandled server error:", err);
+    if (res.headersSent) {
+        return next(err);
+    }
+    return res.status(500).json({ message: "Internal server error" });
 });
 
 // MongoDB Connection
@@ -418,5 +480,16 @@ mongoose.connect(MONGO_URI)
         });
     })
     .catch((error) => {
-        console.log("MongoDB connection error:", error);
+        console.error("MongoDB connection error:", error);
+        process.exit(1);
     });
+
+// Handle unexpected runtime errors
+process.on("unhandledRejection", (reason) => {
+    console.error("Unhandled promise rejection:", reason);
+});
+
+process.on("uncaughtException", (error) => {
+    console.error("Uncaught exception:", error);
+    process.exit(1);
+});
